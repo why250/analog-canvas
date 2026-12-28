@@ -73,7 +73,8 @@ const USAGE = `Analog Canvas from the command line (docs/user/command-line.md)
 
   check <dir> --version <x.y.z> --runtime <manifest.json> --json   check one trusted SKY130 Testbench offline
   new <dir> [--name <name>] [--process <id>]   create a workspace (one Project file)
-  apply <dir> <file.json>... [--cell <c>]      run each file's {"actions":[...]} in order
+  apply <dir> <file.json>... [--cell <c>] [--continue-on-error]
+                                               run each file's {"actions":[...]} in order (binary-split on refusal with --continue-on-error)
   cells <dir>                                  list the Cells: id, name, which is top
   png <dir> [<out.png>] [--cell <c> | --all]   export a Cell (default: the top) as PNG
   svg <dir> [<out.svg>] [--cell <c> | --all]   export a Cell as SVG
@@ -114,6 +115,7 @@ function parse(argv) {
       return { positional: ["check"], checkArgs: argv.toSpliced(index, 1) };
     if (argument === "--json") flags.json = true;
     else if (argument === "--all") flags.all = true;
+    else if (argument === "--continue-on-error") flags.continueOnError = true;
     else if (argument.startsWith("--")) {
       const value = argv[index + 1];
       if (value === undefined || value.startsWith("--"))
@@ -322,11 +324,36 @@ if (command === "new") {
   );
 } else if (command === "apply") {
   if (!rest.length) fail("apply needs one or more action files");
+  const applyBatch = (label, payloadObj) => {
+    const res = call(adapter, dir, "apply_actions", JSON.stringify(payloadObj));
+    if (res?.ok !== false) {
+      console.log(summary(label, res));
+      return { applied: payloadObj.actions?.length ?? 1, refused: 0 };
+    }
+    const actions = Array.isArray(payloadObj.actions) ? payloadObj.actions : [];
+    if (!flags.continueOnError) {
+      console.log(summary(label, res));
+      process.exit(1);
+    }
+    if (actions.length <= 1) {
+      console.log(`${label}: skipped refused action (${summary(label, res)})`);
+      return { applied: 0, refused: actions.length || 1 };
+    }
+    const mid = Math.floor(actions.length / 2);
+    const left = applyBatch(`${label}[0:${mid}]`, { ...payloadObj, actions: actions.slice(0, mid) });
+    const right = applyBatch(`${label}[${mid}:${actions.length}]`, { ...payloadObj, actions: actions.slice(mid) });
+    return { applied: left.applied + right.applied, refused: left.refused + right.refused };
+  };
   for (const file of rest) {
     const input = inCell(dir, readInput(file), flags.cell);
-    const result = call(adapter, dir, "apply_actions", input);
-    console.log(summary(file, result));
-    if (result?.ok === false) process.exit(1);
+    if (!flags.continueOnError) {
+      const result = call(adapter, dir, "apply_actions", input);
+      console.log(summary(file, result));
+      if (result?.ok === false) process.exit(1);
+    } else {
+      const stats = applyBatch(file, JSON.parse(input));
+      console.log(`${file}: continue-on-error complete (applied=${stats.applied}, refused=${stats.refused})`);
+    }
   }
 } else if (command === "cells") {
   for (const { id, name, top } of cells(dir))
