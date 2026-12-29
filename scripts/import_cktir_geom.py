@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """Generic headless importer: cktir-flow SketchGeometryLock (.geom.json) -> analog-canvas (.icproj.json, SVG, PNG).
 
-Zero chip-specific dependencies. Uses Prim's spatial Minimum Spanning Tree (MST)
-for multi-pin nets and `canvas-local.mjs apply --continue-on-error` for fast,
-resilient batch wiring.
+Zero chip-specific dependencies. Uses native analog-canvas symbols (vdd-port, ground, port,
+battery, current-source), skips implicit bulk/substrate ties (B/SUB) on primitive devices,
+routes multi-pin nets via Prim's spatial Minimum Spanning Tree (MST), and applies the
+`textbook` label preset before exporting SVG/PNG.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
-POWER_NETS = frozenset({"vdd", "vdd18", "vdd_a", "vdda", "avdd", "vdd_hv", "vdd_io", "vdd_core", "vcc", "vpwr"})
-GROUND_NETS = frozenset({"vss", "gnd", "0", "sub", "vssa", "avss", "vss_io", "vss_core", "vgnd"})
+POWER_NETS = frozenset({"vdd", "vdd18", "vdd_a", "vdda", "avdd", "vdd_hv", "vdd_io", "vdd_core", "vcc", "vpwr", "nw"})
+GROUND_NETS = frozenset({"vss", "gnd", "0", "sub", "sub!", "vssa", "avss", "ref", "vss_io", "vss_core", "vgnd"})
 
 BUILTIN_SYMBOL_MAP = {
     "nmos": "nmos",
@@ -27,10 +28,16 @@ BUILTIN_SYMBOL_MAP = {
     "cap": "capacitor",
     "ind": "inductor",
     "diode": "diode",
-    "vsrc": "vdc",
-    "isrc": "idc",
+    "vsrc": "battery",
+    "isrc": "current-source",
     "npn": "npn",
     "pnp": "pnp",
+}
+
+_DEFAULT_PASSIVE_VALUE = {
+    "res": "1k",
+    "cap": "100f",
+    "ind": "1n",
 }
 
 
@@ -46,6 +53,17 @@ def is_ground_net(net: str) -> bool:
 
 def _snap10(val: float) -> int:
     return int(round(val / 10.0)) * 10
+
+
+def _clean_spice_value(val: str | None, default: str) -> str:
+    if not val:
+        return default
+    v = val.strip()
+    if re.fullmatch(r"[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+|[fFpPnNuUmMkKgGtT]|meg|MEG)?", v):
+        return v
+    if v.startswith("{") and v.endswith("}"):
+        return v
+    return default
 
 
 def _orient_to_ac(orient: str, kind: str) -> tuple[int, str]:
@@ -71,6 +89,8 @@ def _orient_to_ac(orient: str, kind: str) -> tuple[int, str]:
 
 
 def _ac_pin_name(kind: str, pin: str) -> str:
+    if kind == "port":
+        return "P"
     if kind in ("res", "cap", "ind"):
         return "1" if pin in ("P", "1", "a") else "2"
     if kind == "diode":
@@ -135,12 +155,17 @@ def import_geom_lock(
     stubs: list[list[Any]] = raw.get("stubs", [])
     wires: list[list[Any]] = raw.get("wires", [])
 
-    # Reconstruct pin -> net bindings from markers, stubs, and routed wires
+    # Reconstruct pin -> net bindings from markers, stubs, and routed wires,
+    # skipping implicit bulk/substrate pins (B/SUB) on primitive devices.
     pin_coord_to_refpin: dict[tuple[int, int], list[tuple[str, str]]] = {}
     for el in elements:
-        ref = el["ref"]
+        ref = str(el["ref"])
+        kind = str(el.get("kind", "subckt"))
+        is_prim = not el.get("is_instance") and kind in ("nmos", "pmos", "res", "cap", "ind")
         for pname, pt in el.get("pins", []):
-            pin_coord_to_refpin.setdefault((int(pt[0]), int(pt[1])), []).append((ref, pname))
+            if is_prim and str(pname).upper() in ("B", "SUB"):
+                continue
+            pin_coord_to_refpin.setdefault((int(pt[0]), int(pt[1])), []).append((ref, str(pname)))
 
     taps_by_net: dict[str, list[tuple[str, str]]] = {}
 
@@ -168,12 +193,15 @@ def import_geom_lock(
         ws = Path(tmp) / mod_name
         _run_cli(cli, env, "new", str(ws), "--name", mod_name, "--process", process)
 
-        # 1. Create child cells for instances or unsupported device kinds
+        # 1. Create child cells for hierarchical instances or unsupported device kinds (skip port elements)
         child_defs: dict[str, list[str]] = {}
         for el in elements:
-            if el.get("is_instance") or el.get("kind") not in BUILTIN_SYMBOL_MAP:
-                cid = str(el.get("module_name") or f"dev_{el.get('kind', 'subckt')}")
-                pnames = [p[0] for p in el.get("pins", [])]
+            kind = str(el.get("kind", "subckt"))
+            if kind == "port":
+                continue
+            if el.get("is_instance") or kind not in BUILTIN_SYMBOL_MAP:
+                cid = str(el.get("module_name") or f"dev_{kind}")
+                pnames = [str(p[0]) for p in el.get("pins", [])]
                 if cid not in child_defs or len(pnames) > len(child_defs[cid]):
                     child_defs[cid] = pnames
 
@@ -193,16 +221,39 @@ def import_geom_lock(
                 fp.write_text(json.dumps({"actions": acts}, indent=2))
                 _run_cli(cli, env, "apply", str(ws), str(fp), "--cell", cid)
 
-        # 2. Place top-level cells & primitive parts
+        # 2. Place top-level cells, primitive parts, and native signal ports
         top_cells: list[dict[str, Any]] = []
         top_parts: list[dict[str, Any]] = []
         inst_map: dict[str, tuple[str, str]] = {}
         el_pos: dict[str, tuple[int, int]] = {}
+        placed_ports: set[str] = set()
 
         for el in elements:
             ref = str(el["ref"])
             kind = str(el.get("kind", "subckt"))
             cx, cy = _snap10(float(el["x"]) * scale), _snap10(float(el["y"]) * scale)
+
+            if kind == "port":
+                pname = ref[5:] if ref.startswith("PORT_") else ref
+                if pname in placed_ports or is_power_net(pname) or is_ground_net(pname):
+                    continue
+                placed_ports.add(pname)
+                orient = str(el.get("orient", "R0"))
+                rot = 180 if orient == "R180" else (90 if orient == "R90" else (270 if orient == "R270" else 0))
+                act: dict[str, Any] = {
+                    "kind": "place-component",
+                    "symbol": "port",
+                    "reference": pname,
+                    "position": {"x": cx, "y": cy},
+                }
+                if rot:
+                    act["rotation"] = rot
+                top_parts.append(act)
+                inst_map[ref] = ("port", pname)
+                el_pos[ref] = (cx, cy)
+                el_pos[pname] = (cx, cy)
+                continue
+
             el_pos[ref] = (cx, cy)
             if el.get("is_instance") or kind not in BUILTIN_SYMBOL_MAP:
                 cid = str(el.get("module_name") or f"dev_{kind}")
@@ -213,13 +264,16 @@ def import_geom_lock(
             else:
                 rot, mirror = _orient_to_ac(str(el.get("orient", "R0")), kind)
                 inst_map[ref] = (kind, ref)
-                act: dict[str, Any] = {
+                act = {
                     "kind": "place-component",
                     "symbol": BUILTIN_SYMBOL_MAP[kind],
                     "id": ref,
                     "reference": ref,
                     "position": {"x": cx, "y": cy},
                 }
+                if kind in _DEFAULT_PASSIVE_VALUE:
+                    act["parameters"] = {"value": _clean_spice_value(el.get("value"), _DEFAULT_PASSIVE_VALUE[kind])}
+                    act["showValue"] = True
                 if rot:
                     act["rotation"] = rot
                 if mirror != "none":
@@ -235,16 +289,18 @@ def import_geom_lock(
             f04.write_text(json.dumps({"actions": top_parts}, indent=2))
             _run_cli(cli, env, "apply", str(ws), str(f04), "--continue-on-error")
 
-        # 3. Place supply symbols + build MST signal wires
+        # 3. Place native vdd-port / ground symbols + build Prim-MST signal wires
         supply_parts: list[dict[str, Any]] = []
         wire_actions: list[dict[str, Any]] = []
         sup_idx = 0
         for net, taps in sorted(taps_by_net.items()):
             if is_power_net(net) or is_ground_net(net):
-                sym = "vdd" if is_power_net(net) else "gnd"
-                dy = -50 if is_power_net(net) else 50
+                is_pwr = is_power_net(net)
+                sym = "vdd-port" if is_pwr else "ground"
+                sym_pin = "P" if is_pwr else "0"
+                dy = -50 if is_pwr else 60
                 for ref, pin in taps:
-                    if ref not in inst_map:
+                    if ref not in inst_map or inst_map[ref][0] == "port":
                         continue
                     sup_idx += 1
                     sid = f"sup_{sup_idx}"
@@ -255,7 +311,7 @@ def import_geom_lock(
                     wire_actions.append({
                         "kind": "connect",
                         "from": {"kind": "pin", "instance": iref, "pin": ac_pin},
-                        "to": {"kind": "pin", "instance": sid, "pin": "1"},
+                        "to": {"kind": "pin", "instance": sid, "pin": sym_pin},
                     })
             else:
                 endpoints = []
@@ -264,7 +320,8 @@ def import_geom_lock(
                         continue
                     ikind, iref = inst_map[ref]
                     ac_pin = pin if ikind == "cell" else _ac_pin_name(ikind, pin)
-                    endpoints.append((iref, ac_pin))
+                    if (iref, ac_pin) not in endpoints:
+                        endpoints.append((iref, ac_pin))
                 for a, b in _prim_mst_edges(endpoints, el_pos):
                     wire_actions.append({
                         "kind": "connect",
@@ -281,7 +338,11 @@ def import_geom_lock(
             f05.write_text(json.dumps({"actions": wire_actions}, indent=2))
             _run_cli(cli, env, "apply", str(ws), str(f05), "--continue-on-error")
 
-        # 4. Export SVG + PNG + icproj.json
+        # 4. Apply textbook label preset and export SVG + PNG + icproj.json
+        f06 = ws / "06_labels.json"
+        f06.write_text(json.dumps({"actions": [{"kind": "apply-label-preset", "preset": "textbook"}]}, indent=2))
+        _run_cli(cli, env, "apply", str(ws), str(f06), check=False)
+
         _run_cli(cli, env, "svg", str(ws))
         _run_cli(cli, env, "png", str(ws))
         outputs = {
